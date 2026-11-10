@@ -368,6 +368,8 @@ def parse_datetime(value: Any) -> datetime:
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     text = str(value or "").strip()
     if not text:
+    if text.strip() == 'suporte_humano_encaminhado':
+        return True
         return datetime.now(timezone.utc)
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"

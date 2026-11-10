@@ -4,6 +4,11 @@ import hmac
 from hermes_myzap_plugin import adapter as adaptador
 
 
+def test_confirmacao_interna_de_encaminhamento_nao_duplica_aviso_ao_cliente():
+    assert adaptador.is_filtered_runtime_status('SUPORTE_HUMANO_ENCAMINHADO')
+    assert not adaptador.is_filtered_runtime_status('O cliente perguntou sobre suporte_humano_encaminhado.')
+
+
 def test_conversa_nfe_e_fixada_pela_api_e_nao_pelo_modelo(monkeypatch):
     monkeypatch.setenv('GERANET_NFE_ATENDIMENTO_CHAVE_API', 'segredo-ficticio')
     mensagem = {
