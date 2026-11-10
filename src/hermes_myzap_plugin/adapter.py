@@ -782,6 +782,9 @@ def configuracao_credencial_mcp_widget(message: Dict[str, Any]) -> Optional[Tupl
 
     parametro = str(contexto.get(f"mcp_{servidor}_parametro_credencial") or "").strip()
     credencial = usuario_externo_id(message)
+    if servidor == 'geranet_nfe' and not credencial:
+        parametro = 'chave_api'
+        return servidor, parametro, ''
     if not parametro or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parametro) or not credencial:
         return None
 
@@ -855,6 +858,14 @@ def registrar_credencial_mcp_sessao(chave_sessao: str, message: Dict[str, Any]) 
             if not empresa.isdecimal() or int(empresa) <= 0:
                 return
             parametros_contexto['empresa_id'] = int(empresa)
+        if servidor == 'geranet_nfe':
+            conversa = str(message.get('conversaId') or '')
+            if re.fullmatch(r'[1-9][0-9]{0,9}', conversa) and int(conversa) <= 2147483647:
+                parametros_contexto['conversa_id'] = int(conversa)
+                segredo = _env('GERANET_NFE_ATENDIMENTO_CHAVE_API')
+                if segredo:
+                    vinculo = conversa + ':' + hashlib.sha256(configuracao[2].encode()).hexdigest()
+                    parametros_contexto['assinatura_conversa'] = hmac.new(segredo.encode(), vinculo.encode(), hashlib.sha256).hexdigest()
         configuracao = (*configuracao, parametros_contexto)
         _credenciais_mcp_por_sessao[chave_sessao] = configuracao
         _credenciais_mcp_por_sessao.move_to_end(chave_sessao)
