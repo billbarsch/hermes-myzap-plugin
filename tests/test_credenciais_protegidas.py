@@ -284,7 +284,7 @@ def test_impressao_compilada_independe_do_caminho_e_distingue_classe_antiga_no_m
 def test_prova_usa_interceptador_real_capturado_no_registro_e_nao_global_do_connect(tmp_path, monkeypatch):
     monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: tmp_path / 'sessions/sessions.json')
     registro = {}
-    contexto = SimpleNamespace(register_middleware=lambda evento, funcao: registro.update(interceptador=funcao), register_platform=lambda **parametros: registro.update(plataforma=parametros))
+    contexto = SimpleNamespace(register_middleware=lambda evento, funcao: registro.update(interceptador=funcao), register_platform=lambda **parametros: registro.update(plataforma=parametros), register_tool=lambda **parametros: None)
     adaptador.register(contexto)
     interceptador_real = registro['interceptador']
 

@@ -73,6 +73,37 @@ def test_widget_destination_requires_exact_hash_shape():
 
 
 @pytest.mark.parametrize('tamanho', [14, 48])
+def test_resolvedor_envio_reconhece_widget_sem_normalizar_como_telefone(tamanho):
+    destino = 'widget_' + 'a1' * (tamanho // 2)
+    assert adapter_module.analisar_destino_envio(destino) == (destino, None)
+    assert adapter_module.validar_destino_envio(destino) is True
+
+
+@pytest.mark.parametrize('destino', ['widget_abc123', 'widget_' + 'a' * 32, 'widget_' + 'A' * 48, 'widget_' + 'a' * 48 + ':outro', 'cliente123', '123', '1234567890123456'])
+def test_resolvedor_envio_recusa_endereco_invalido(destino):
+    assert adapter_module.analisar_destino_envio(destino) is None
+    assert adapter_module.validar_destino_envio(destino) is False
+
+
+def test_registro_informa_resolvedor_e_validador_ao_hermes():
+    class Contexto:
+        def register_middleware(self, *argumentos):
+            pass
+
+        def register_tool(self, **parametros):
+            self.ferramenta = parametros
+
+        def register_platform(self, **parametros):
+            self.parametros = parametros
+
+    contexto = Contexto()
+    adapter_module.register(contexto)
+    assert contexto.parametros['parse_target_ref_fn'] is adapter_module.analisar_destino_envio
+    assert contexto.parametros['validate_target_ref_fn'] is adapter_module.validar_destino_envio
+    assert adapter_module.analisar_destino_envio('+55 (62) 99999-0000@s.whatsapp.net') == ('5562999990000', None)
+
+
+@pytest.mark.parametrize('tamanho', [14, 48])
 @pytest.mark.parametrize('autenticado', [True, False])
 def test_fluxo_real_widget_preserva_destino_identidade_opaca_redacao_e_resposta(monkeypatch, tamanho, autenticado):
     async def executar():
@@ -202,6 +233,7 @@ class ClienteEnvioAvulso(FakeClient):
 
 @pytest.mark.parametrize("destino, esperado", [
     ("widget_abc123def45678", "widget_abc123def45678"),
+    ("widget_" + "a1" * 24, "widget_" + "a1" * 24),
     ("+55 (62) 99999-0000", "5562999990000"),
 ])
 @pytest.mark.parametrize("com_arquivo", [False, True])
@@ -1066,6 +1098,7 @@ def test_send_document_posts_media(monkeypatch, tmp_path):
         assert fake.posts[0]["files"]["arquivo"][0] == "boleto.pdf"
         assert fake.posts[0]["files"]["arquivo"][1] == b"%PDF-1.4\nTESTE"
         assert fake.posts[0]["files"]["arquivo"][2] == "application/pdf"
+        assert fake.posts[0]["kwargs"]["timeout"] == 180.0
 
     asyncio.run(run())
 

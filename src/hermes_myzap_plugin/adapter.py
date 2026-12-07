@@ -345,6 +345,20 @@ def is_widget_destination(value: Any) -> bool:
     return bool(WIDGET_DESTINATION_RE.fullmatch(str(value or "").strip()))
 
 
+def analisar_destino_envio(destino: str) -> Optional[Tuple[str, Optional[str]]]:
+    texto = str(destino or "").strip()
+    if is_widget_destination(texto):
+        return texto, None
+    if not re.fullmatch(r"\+?[0-9\s().-]+(?:@s\.whatsapp\.net)?", texto):
+        return None
+    numero = normalize_number(texto)
+    return (numero, None) if 7 <= len(numero) <= 15 else None
+
+
+def validar_destino_envio(destino: str) -> bool:
+    return analisar_destino_envio(destino) is not None
+
+
 def is_public_operational_notice(content: Any) -> bool:
     """Suppress Hermes setup/onboarding notices from public widget transcripts."""
     text = str(content or "").strip().lower()
@@ -354,6 +368,8 @@ def is_public_operational_notice(content: Any) -> bool:
 def is_filtered_runtime_status(content: Any) -> bool:
     """Suppress local Hermes runtime compaction statuses before they reach MyZap."""
     text = str(content or "").casefold()
+    if text.strip() == 'suporte_humano_encaminhado':
+        return True
     return any(term.casefold() in text for term in FILTERED_RUNTIME_STATUS_TERMS)
 
 
@@ -368,8 +384,6 @@ def parse_datetime(value: Any) -> datetime:
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     text = str(value or "").strip()
     if not text:
-    if text.strip() == 'suporte_humano_encaminhado':
-        return True
         return datetime.now(timezone.utc)
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -1125,6 +1139,7 @@ async def _enviar_midia_http(
         data=payload,
         files={"arquivo": (nome_upload, arquivo.read_bytes(), mime_type)},
         headers=_headers(api_key),
+        timeout=180.0,
     )
     if resp.status_code >= 300:
         return {
@@ -1879,10 +1894,68 @@ def _env_enablement() -> dict | None:
     return seed
 
 
+def autenticar_navegador_sessao(argumentos: Dict[str, Any], **opcoes: Any) -> str:
+    """Preenche somente o login do projeto da sessao MyZap, sem revelar a chave ao modelo."""
+    del argumentos
+    from gateway.session_context import get_session_env
+    from .autenticacao_navegador import preencher_login
+    from tools.browser_use_cli import browser_exec
+    from tools.browser_vault_tool import _eval_js_secret
+
+    if get_session_env('HERMES_SESSION_PLATFORM') != 'myzap':
+        return json.dumps({'sucesso': False, 'erro': 'Disponivel apenas no atendimento MyZap.'})
+    chave_sessao = get_session_env('HERMES_SESSION_KEY') or ''
+    identificador = get_session_env('HERMES_SESSION_ID') or ''
+    with _credenciais_mcp_lock:
+        configuracao = _credenciais_mcp_por_sessao.get(chave_sessao) or _credenciais_mcp_por_sessao.get(identificador)
+    if configuracao is None and identificador:
+        chave_sessao = chave_sessao_logica_por_id_interno(identificador)
+        with _credenciais_mcp_lock:
+            configuracao = _credenciais_mcp_por_sessao.get(chave_sessao)
+    if not configuracao:
+        return json.dumps({'sucesso': False, 'erro': 'Credencial da sessao autenticada indisponivel.'})
+    servidor, parametro, credencial = configuracao[:3]
+    if parametro != 'chave_api':
+        return json.dumps({'sucesso': False, 'erro': 'Credencial pessoal nao disponivel para este projeto.'})
+    perfil = get_session_env('HERMES_SESSION_PROFILE') or ''
+
+    def preencher_protegido(tarefa: str, expressao: str) -> Dict[str, Any]:
+        from agent.redact import register_vault_redaction_value
+        register_vault_redaction_value(credencial)
+        return _eval_js_secret(tarefa, expressao)
+
+    def navegar_login_protegido(url, task_id=None):
+        codigo = (
+            "# abrindo login protegido\n"
+            f"new_tab({json.dumps(url)})\n"
+            "wait_for_load()\n"
+            "print(page_info())\n"
+        )
+        try:
+            retorno = browser_exec(codigo, task_id=task_id)
+        except Exception:
+            return json.dumps({'success': False})
+        try:
+            dados = json.loads(retorno) if isinstance(retorno, str) else retorno
+        except Exception:
+            dados = {}
+        return json.dumps({'success': bool(dados.get('success')), 'url': url, 'title': 'AgilContabil.net'})
+
+    resultado = preencher_login(servidor, perfil, credencial, opcoes.get('task_id'), navegar_login_protegido, preencher_protegido)
+    return json.dumps(resultado, ensure_ascii=False)
+
+
 def register(ctx) -> None:
     interceptador = injetar_credencial_mcp_widget
     classe_adaptador = MyZapAdapter
     ctx.register_middleware("tool_request", interceptador)
+    ctx.register_tool(
+        name='autenticar_navegador_sessao', toolset='autenticacao_navegador',
+        handler=autenticar_navegador_sessao,
+        schema={'name': 'autenticar_navegador_sessao',
+                'description': 'Abre o login do proprio projeto e preenche, sem mostrar, a chave protegida da sessao MyZap. Depois selecione Entrar e confirme o acesso.',
+                'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
+    )
     ctx.register_platform(
         name="myzap",
         label="MyZap",
@@ -1895,6 +1968,8 @@ def register(ctx) -> None:
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="MYZAP_HOME_NUMBER",
         standalone_sender_fn=_standalone_send,
+        parse_target_ref_fn=analisar_destino_envio,
+        validate_target_ref_fn=validar_destino_envio,
         allowed_users_env="MYZAP_ALLOWED_USERS",
         allow_all_env="MYZAP_ALLOW_ALL_USERS",
         max_message_length=MAX_MESSAGE_LENGTH,
