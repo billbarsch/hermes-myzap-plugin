@@ -171,6 +171,7 @@ FILTERED_RUNTIME_STATUS_TERMS = (
     "gateway shutting down",
     "Skipping concurrent compression",
     "interrupting current task",
+    "already received a different message under this message id",
 )
 DEFAULT_STATE_FILENAME = "myzap_poll_state.json"
 
