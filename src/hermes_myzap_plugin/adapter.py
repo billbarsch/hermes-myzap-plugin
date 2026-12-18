@@ -172,6 +172,7 @@ FILTERED_RUNTIME_STATUS_TERMS = (
     "Skipping concurrent compression",
     "interrupting current task",
     "already received a different message under this message id",
+    "hermes is restarting",
 )
 DEFAULT_STATE_FILENAME = "myzap_poll_state.json"
 
