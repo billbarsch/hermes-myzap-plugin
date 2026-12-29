@@ -33,6 +33,7 @@ def isolated_hermes_home(monkeypatch, tmp_path):
     # agrupamento abaixo usam janelas curtas próprias para não esperar 10s.
     monkeypatch.setenv("MYZAP_TEXT_BATCH_DELAY_SECONDS", "0")
     monkeypatch.setenv("MYZAP_TEXT_BATCH_SPLIT_DELAY_SECONDS", "0")
+    adapter_module._credenciais_mcp_por_sessao.clear()
 
 
 def test_profile_guard_blocks_wrong_profile(monkeypatch):
@@ -122,10 +123,10 @@ def test_fluxo_real_widget_preserva_destino_identidade_opaca_redacao_e_resposta(
         assert eventos[0].source.chat_id == eventos[0].source.user_id == destino
         if autenticado:
             assert credencial not in eventos[0].channel_context
-            argumentos = injetar_credencial_mcp_widget(tool_name='mcp__geranet_teste__consultar', evento=eventos[0])['args']
+            argumentos = injetar_credencial_mcp_widget(tool_name='mcp__geranet_teste__consultar', session_id=atendente._chave_sessao_mensagem(mensagem))['args']
             assert argumentos['chave_api'] == credencial
         else:
-            assert injetar_credencial_mcp_widget(tool_name='mcp__geranet_teste__consultar', evento=eventos[0]) is None
+            assert injetar_credencial_mcp_widget(tool_name='mcp__geranet_teste__consultar', session_id=atendente._chave_sessao_mensagem(mensagem)) is None
         assert (await atendente.send(destino, 'Resposta ficticia')).success is True
         assert cliente.posts[-1]['json']['numero'] == destino
     asyncio.run(executar())
@@ -741,18 +742,14 @@ def test_widget_injeta_credencial_mcp_integra_na_ferramenta(monkeypatch):
             },
         }
         adaptador._http_client = FakeClient({"mensagens": [mensagem]})
-        eventos = []
-        async def capturar(event):
-            eventos.append(event)
-        adaptador.handle_message = capturar
+        adaptador.handle_message = lambda event: asyncio.sleep(0)
 
         assert await adaptador.poll_once() == 1
-        assert len(eventos) == 1
 
         resultado = injetar_credencial_mcp_widget(
             tool_name="mcp__maisagil__relatorios_vendas_clientes_consultar",
             args={"chave_api": credencial[:-1], "limite": 5},
-            evento=eventos[0],
+            session_id="agent:main:myzap:dm:widget_abc123def45678",
         )
 
         assert resultado is not None
@@ -763,35 +760,62 @@ def test_widget_injeta_credencial_mcp_integra_na_ferramenta(monkeypatch):
     asyncio.run(run())
 
 
-def test_widget_nao_injeta_credencial_em_outro_mcp(monkeypatch):
+def test_widget_injeta_credencial_usando_id_interno_do_historico(monkeypatch):
     async def run():
-        monkeypatch.setenv("MYZAP_TEXT_BATCH_DELAY_SECONDS", "0")
         cfg = PlatformConfig(enabled=True, extra={"base_url": "https://example.test/api/v1", "api_key": "key"})
         adaptador = MyZapAdapter(cfg)
+        credencial = "b" * 63 + "5"
+        chave_sessao = "agent:main:myzap:dm:widget_abc123def45678"
         mensagem = {
-            "id": 232,
+            "id": 231,
             "direcao": "RECEBIDA",
             "conteudo": "Consultar ranking",
             "remoteJid": "widget_abc123def45678",
             "conversaId": 8,
             "criadoEm": "2026-08-07T12:00:00.000Z",
-            "usuarioExternoId": "credencial-correta",
-            "contextoExterno": {"mcp_preferido": "maisagil", "mcp_maisagil_parametro_credencial": "chave_api"},
+            "usuarioExternoId": credencial,
+            "contextoExterno": {
+                "mcp_preferido": "maisagil",
+                "mcp_maisagil_parametro_credencial": "chave_api",
+            },
         }
         adaptador._http_client = FakeClient({"mensagens": [mensagem]})
-        eventos = []
-        async def capturar(event):
-            eventos.append(event)
-        adaptador.handle_message = capturar
+        adaptador.handle_message = lambda event: asyncio.sleep(0)
+
         assert await adaptador.poll_once() == 1
-        resultado = injetar_credencial_mcp_widget(
-            tool_name="mcp__outro__consultar",
-            args={"chave_api": "credencial-original"},
-            evento=eventos[0],
+
+        caminho_sessoes = adapter_module.caminho_registro_sessoes_hermes()
+        caminho_sessoes.parent.mkdir(parents=True, exist_ok=True)
+        caminho_sessoes.write_text(
+            json.dumps({chave_sessao: {"session_id": "20260807_120000_abc123"}}),
+            encoding="utf-8",
         )
-        assert resultado is None
+
+        resultado = injetar_credencial_mcp_widget(
+            tool_name="mcp__maisagil__relatorios_vendas_clientes_consultar",
+            args={"chave_api": credencial[:-1], "limite": 5},
+            session_id="20260807_120000_abc123",
+        )
+
+        assert resultado is not None
+        assert resultado["args"]["chave_api"] == credencial
+        assert resultado["args"]["limite"] == 5
 
     asyncio.run(run())
+
+
+def test_widget_nao_injeta_credencial_em_outro_mcp():
+    adapter_module._credenciais_mcp_por_sessao[
+        "agent:main:myzap:dm:widget_abc123def45678"
+    ] = ("maisagil", "chave_api", "credencial-correta")
+
+    resultado = injetar_credencial_mcp_widget(
+        tool_name="mcp__outro__consultar",
+        args={"chave_api": "credencial-original"},
+        session_id="agent:main:myzap:dm:widget_abc123def45678",
+    )
+
+    assert resultado is None
 
 
 def test_poll_once_filters_widget_by_allowed_context(monkeypatch):
