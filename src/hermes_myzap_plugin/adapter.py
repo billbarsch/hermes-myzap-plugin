@@ -196,6 +196,11 @@ FILTERED_RUNTIME_STATUS_TERMS = (
     "interrupting current task",
     "already received a different message under this message id",
     "hermes is restarting",
+    "plugins updated automatically",
+    "hermes plugins auto-update off",
+    "needs your review; nothing was changed. run `hermes plugins update",
+    "needs a newer hermes; nothing was changed. run `hermes update`",
+    "could not be applied automatically. run `hermes plugins update",
 )
 DEFAULT_STATE_FILENAME = "myzap_poll_state.json"
 

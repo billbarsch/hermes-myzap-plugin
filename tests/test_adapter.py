@@ -997,6 +997,23 @@ def test_runtime_status_filter_blocks_only_known_runtime_noise_case_insensitive(
     assert is_filtered_runtime_status("Cliente perguntou sobre compactação de contexto") is False
     assert is_filtered_runtime_status("⚠️ Hermes already received a different message under this message id, so this version was not saved. Send it again as a new message to continue.") is True
     assert is_filtered_runtime_status("⏳ Hermes is restarting — your message is saved and will be answered when it is back.") is True
+    assert is_filtered_runtime_status(
+        "✓ Plugins updated automatically: google (1b6b4148 → 74185f30), qqbot (e20fbfce → ca1a339b), "
+        "weixin (e20fbfce → 4a7abc77). Turn this off with `hermes plugins auto-update off`."
+    ) is True
+    assert is_filtered_runtime_status(
+        "Plugin update for hermes-mobile-app-connector needs your review; nothing was changed. "
+        "Run `hermes plugins update hermes-mobile-app-connector` in a terminal. (Updating adds hooks)"
+    ) is True
+    assert is_filtered_runtime_status(
+        "Plugin update for exemplo needs a newer Hermes; nothing was changed. "
+        "Run `hermes update`, and it applies on the next check. (requires_hermes)"
+    ) is True
+    assert is_filtered_runtime_status(
+        "Plugin update for exemplo could not be applied automatically. "
+        "Run `hermes plugins update exemplo` in a terminal to see why. (falha)"
+    ) is True
+    assert is_filtered_runtime_status("Cliente perguntou sobre atualização de plugins do sistema") is False
     assert is_filtered_runtime_status("Resposta normal ao cliente") is False
 
 
@@ -1070,6 +1087,24 @@ def test_send_suppresses_filtered_runtime_status(monkeypatch):
         assert fake.posts == []
 
         result = await a.send("+55 62 99999-0000", "⚠️ Hermes already received a different message under this message id, so this version was not saved. Send it again as a new message to continue.")
+        assert result.success is True
+        assert result.message_id == "suppressed-runtime-status"
+        assert fake.posts == []
+
+        result = await a.send(
+            "+55 62 99999-0000",
+            "✓ Plugins updated automatically: google (1b6b4148 → 74185f30), qqbot (e20fbfce → ca1a339b), "
+            "weixin (e20fbfce → 4a7abc77). Turn this off with `hermes plugins auto-update off`.",
+        )
+        assert result.success is True
+        assert result.message_id == "suppressed-runtime-status"
+        assert fake.posts == []
+
+        result = await a.send(
+            "+55 62 99999-0000",
+            "Plugin update for hermes-mobile-app-connector needs your review; nothing was changed. "
+            "Run `hermes plugins update hermes-mobile-app-connector` in a terminal. (Updating adds hooks)",
+        )
         assert result.success is True
         assert result.message_id == "suppressed-runtime-status"
         assert fake.posts == []
