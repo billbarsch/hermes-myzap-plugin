@@ -23,14 +23,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import sqlite3
 import math
 import mimetypes
 import json
 import logging
 import os
 import re
-import threading
 import time
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -157,15 +155,12 @@ DEDUP_MAX_SIZE = 5000
 RECONNECT_BACKOFF_SECONDS = (2, 5, 10, 30, 60)
 DEFAULT_REQUIRED_PROFILE = ""
 WIDGET_DESTINATION_RE = re.compile(r"^widget_(?:[a-f0-9]{14}|[a-f0-9]{48})$")
-MAX_CREDENCIAIS_MCP_SESSAO = 5000
 ATRASO_AGRUPAMENTO_TEXTO_PADRAO_SEGUNDOS = 10.0
 ATRASO_AGRUPAMENTO_TEXTO_LONGO_PADRAO_SEGUNDOS = 15.0
 LIMITE_TEXTO_LONGO_AGRUPAMENTO = 1024
 URL_CHAT_WIDGET_MYZAP = "https://www.myzap.net/chat-widget"
 URL_API_PUBLICA_MYZAP = "https://api.myzap.net/api"
 
-_credenciais_mcp_por_sessao: "OrderedDict[str, Tuple[Any, ...]]" = OrderedDict()
-_credenciais_mcp_lock = threading.Lock()
 HOME_CHANNEL_NOTICE_PREFIX = "no home channel is set for myzap"
 FILTERED_RUNTIME_STATUS_TERMS = (
     "gateway shutting down",
@@ -848,49 +843,36 @@ def impressao_codigo_funcao(funcao: Any) -> Optional[str]:
     return hashlib.sha256(json.dumps(estrutura, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
-def registrar_credencial_mcp_sessao(chave_sessao: str, message: Dict[str, Any]) -> None:
+def preparar_credencial_mcp_widget(message: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+    """Extrai a credencial protegida diretamente da mensagem do widget, sem guardá-la em cache."""
     configuracao = configuracao_credencial_mcp_widget(message)
-    if not chave_sessao:
-        return
+    if configuracao is None:
+        return None
 
-    with _credenciais_mcp_lock:
-        anterior = _credenciais_mcp_por_sessao.get(chave_sessao)
-        if anterior is not None:
-            for identificador, valor in list(_credenciais_mcp_por_sessao.items()):
-                if valor is anterior:
-                    del _credenciais_mcp_por_sessao[identificador]
-        if configuracao is None:
-            return
-        contexto = contexto_externo_widget(message)
-        servidor = configuracao[0]
-        parametros_recebidos = contexto.get(f"mcp_{servidor}_parametros_contexto")
-        parametros_contexto = {}
-        if isinstance(parametros_recebidos, dict):
-            nomes_permitidos = ("empresa_codigo", "unidade_codigo", "empresa_id") if servidor == 'geranet_ponto' else ("empresa_codigo", "unidade_codigo")
-            for nome in nomes_permitidos:
-                valor = parametros_recebidos.get(nome)
-                if isinstance(valor, (str, int)) and not isinstance(valor, bool) and 0 < len(str(valor).strip()) <= 255:
-                    parametros_contexto[nome] = str(valor).strip()
-        if servidor == 'geranet_ponto':
-            empresa = parametros_contexto.get('empresa_id', '')
-            if not empresa.isdecimal() or int(empresa) <= 0:
-                return
-            parametros_contexto['empresa_id'] = int(empresa)
-        if servidor == 'geranet_nfe':
-            conversa = str(message.get('conversaId') or '')
-            if re.fullmatch(r'[1-9][0-9]{0,9}', conversa) and int(conversa) <= 2147483647:
-                parametros_contexto['conversa_id'] = int(conversa)
-                segredo = _env('GERANET_NFE_ATENDIMENTO_CHAVE_API')
-                if segredo:
-                    vinculo = conversa + ':' + hashlib.sha256(configuracao[2].encode()).hexdigest()
-                    parametros_contexto['assinatura_conversa'] = hmac.new(segredo.encode(), vinculo.encode(), hashlib.sha256).hexdigest()
-        configuracao = (*configuracao, parametros_contexto)
-        _credenciais_mcp_por_sessao[chave_sessao] = configuracao
-        _credenciais_mcp_por_sessao.move_to_end(chave_sessao)
-        while len(_credenciais_mcp_por_sessao) > MAX_CREDENCIAIS_MCP_SESSAO:
-            _credenciais_mcp_por_sessao.popitem(last=False)
-    if Path(__file__).with_name("diagnostico-mcp.ativo").is_file():
-        logger.info("[myzap] MCP contexto: sessao=%s servidor=%s modulo=%s", hashlib.sha256(chave_sessao.encode()).hexdigest()[:12], servidor, __name__)
+    contexto = contexto_externo_widget(message)
+    servidor = configuracao[0]
+    parametros_recebidos = contexto.get(f"mcp_{servidor}_parametros_contexto")
+    parametros_contexto = {}
+    if isinstance(parametros_recebidos, dict):
+        nomes_permitidos = ("empresa_codigo", "unidade_codigo", "empresa_id") if servidor == 'geranet_ponto' else ("empresa_codigo", "unidade_codigo")
+        for nome in nomes_permitidos:
+            valor = parametros_recebidos.get(nome)
+            if isinstance(valor, (str, int)) and not isinstance(valor, bool) and 0 < len(str(valor).strip()) <= 255:
+                parametros_contexto[nome] = str(valor).strip()
+    if servidor == 'geranet_ponto':
+        empresa = parametros_contexto.get('empresa_id', '')
+        if not empresa.isdecimal() or int(empresa) <= 0:
+            return None
+        parametros_contexto['empresa_id'] = int(empresa)
+    if servidor == 'geranet_nfe':
+        conversa = str(message.get('conversaId') or '')
+        if re.fullmatch(r'[1-9][0-9]{0,9}', conversa) and int(conversa) <= 2147483647:
+            parametros_contexto['conversa_id'] = int(conversa)
+            segredo = _env('GERANET_NFE_ATENDIMENTO_CHAVE_API')
+            if segredo:
+                vinculo = conversa + ':' + hashlib.sha256(configuracao[2].encode()).hexdigest()
+                parametros_contexto['assinatura_conversa'] = hmac.new(segredo.encode(), vinculo.encode(), hashlib.sha256).hexdigest()
+    return (*configuracao, parametros_contexto)
 
 
 def caminho_registro_sessoes_hermes() -> Path:
@@ -904,44 +886,31 @@ def caminho_registro_sessoes_hermes() -> Path:
     return raiz_hermes / "sessions" / "sessions.json"
 
 
-def chave_sessao_logica_por_id_interno(session_id: str) -> str:
-    if not session_id:
-        return ""
-
-    registro_legado = caminho_registro_sessoes_hermes()
-    banco_sessoes = registro_legado.parent.parent / "state.db"
-    if banco_sessoes.is_file():
-        # O gateway atual usa SQLite como autoridade; ele não grava mais o espelho
-        # sessions.json. Consulte somente a sessão viva do próprio perfil.
-        conexao = None
-        try:
-            conexao = sqlite3.connect(banco_sessoes.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-            registro = conexao.execute(
-                "SELECT session_key FROM sessions WHERE id = ? AND ended_at IS NULL LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            return str(registro[0] or "") if registro else ""
-        except (OSError, sqlite3.Error):
-            return ""
-        finally:
-            if conexao is not None:
-                conexao.close()
-
+def _evento_turno_myzap() -> Any:
+    """O evento do turno corrente vem do contexto estável do gateway, não deste módulo."""
     try:
-        sessoes = json.loads(registro_legado.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return ""
+        from gateway.session_context import _SESSION_TURN_EVENT
+    except (ImportError, AttributeError):
+        return None
+    return _SESSION_TURN_EVENT.get()
 
-    if not isinstance(sessoes, dict):
-        return ""
 
-    for chave_sessao, dados_sessao in sessoes.items():
-        if not isinstance(dados_sessao, dict):
-            continue
-        if str(dados_sessao.get("session_id") or "") == session_id:
-            return str(chave_sessao)
-
-    return ""
+def configuracao_credencial_mcp_do_turno(evento: Any = None) -> Optional[Tuple[Any, ...]]:
+    """Obtém a credencial do evento MyZap do turno atual; nunca reaproveita outro turno."""
+    if evento is None:
+        evento = _evento_turno_myzap()
+    if evento is None:
+        return None
+    origem = getattr(evento, "source", None)
+    if origem is not None:
+        plataforma = getattr(origem, "platform", None)
+        valor_plataforma = getattr(plataforma, "value", plataforma)
+        if str(valor_plataforma or "").strip().lower() != "myzap":
+            return None
+    mensagem = getattr(evento, "raw_message", None)
+    if not isinstance(mensagem, dict):
+        return None
+    return preparar_credencial_mcp_widget(mensagem)
 
 
 def injetar_credencial_mcp_widget(
@@ -949,20 +918,18 @@ def injetar_credencial_mcp_widget(
     tool_name: str = "",
     args: Optional[Dict[str, Any]] = None,
     session_id: str = "",
+    evento: Any = None,
     **kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
     del kwargs
-    with _credenciais_mcp_lock:
-        configuracao = _credenciais_mcp_por_sessao.get(session_id)
-
-    chave_sessao = ""
-    if configuracao is None:
-        chave_sessao = chave_sessao_logica_por_id_interno(session_id)
-        if chave_sessao:
-            with _credenciais_mcp_lock:
-                configuracao = _credenciais_mcp_por_sessao.get(chave_sessao)
+    configuracao = configuracao_credencial_mcp_do_turno(evento)
     if str(tool_name or "").startswith("mcp__") and Path(__file__).with_name("diagnostico-mcp.ativo").is_file():
-        logger.info("[myzap] MCP middleware: sessao=%s registro=%s contexto=%s home=%s modulo=%s", hashlib.sha256(session_id.encode()).hexdigest()[:12], hashlib.sha256(chave_sessao.encode()).hexdigest()[:12] if chave_sessao else "ausente", configuracao is not None, caminho_registro_sessoes_hermes().parent.parent, __name__)
+        logger.info(
+            "[myzap] MCP middleware: sessao=%s contexto=%s modulo=%s",
+            hashlib.sha256(session_id.encode()).hexdigest()[:12],
+            configuracao is not None,
+            __name__,
+        )
 
     if configuracao is None:
         return None
@@ -983,7 +950,7 @@ def injetar_credencial_mcp_widget(
                     argumentos[nome][campo] = valor
     return {
         "args": argumentos,
-        "middleware": "myzap_credencial_mcp_sessao",
+        "middleware": "myzap_credencial_mcp_turno",
     }
 
 
@@ -1279,10 +1246,7 @@ class MyZapAdapter(BasePlatformAdapter):
         diretorio.mkdir(parents=True, exist_ok=True, mode=0o700)
         conexao = getattr(self.connect, '__func__', self.connect)
         despacho = getattr(self._dispatch_if_relevant, '__func__', self._dispatch_if_relevant)
-        registro_credencial = despacho.__globals__.get('registrar_credencial_mcp_sessao')
         interceptador = self._interceptador_registrado
-        cache_registro = registro_credencial.__globals__.get('_credenciais_mcp_por_sessao') if registro_credencial else None
-        cache_interceptador = interceptador.__globals__.get('_credenciais_mcp_por_sessao') if interceptador else None
         classificador = despacho.__globals__.get('is_widget_destination')
         auxiliares = [despacho.__globals__.get(nome) for nome in ['message_destination', 'widget_public_id', 'identificador_remetente_mensagem', 'texto_contexto_externo_widget']]
         auxiliares += [getattr(funcao, '__func__', funcao) for funcao in [self._number_allowed, self.send, self._chave_sessao_mensagem]]
@@ -1298,7 +1262,7 @@ class MyZapAdapter(BasePlatformAdapter):
             'origem_despacho': despacho.__code__.co_filename,
             'origem_middleware': interceptador.__code__.co_filename if interceptador else None,
             'middleware_registrado_confirmado': interceptador is not None,
-            'registro_middleware_mesmo_cache': cache_registro is not None and cache_registro is cache_interceptador,
+            'credencial_por_turno': True,
             'classificador_widget_compartilhado': callable(classificador) and all(funcao is classificador for funcao in classificadores),
             'classificador_widget': {
                 'padrao': getattr(expressao, 'pattern', None),
@@ -1308,7 +1272,6 @@ class MyZapAdapter(BasePlatformAdapter):
             'funcoes_compiladas': {
                 'connect': impressao_codigo_funcao(conexao),
                 '_dispatch_if_relevant': impressao_codigo_funcao(despacho),
-                'registrar_credencial_mcp_sessao': impressao_codigo_funcao(registro_credencial),
                 'injetar_credencial_mcp_widget': impressao_codigo_funcao(interceptador),
                 'is_widget_destination': impressao_codigo_funcao(classificador),
             },
@@ -1402,6 +1365,9 @@ class MyZapAdapter(BasePlatformAdapter):
                 existente.reply_to_text = getattr(evento, "reply_to_text", None)
             if not getattr(existente, "channel_context", None) and getattr(evento, "channel_context", None):
                 existente.channel_context = evento.channel_context
+            mensagem_recente = getattr(evento, "raw_message", None)
+            if isinstance(mensagem_recente, dict) and configuracao_credencial_mcp_widget(mensagem_recente):
+                existente.raw_message = mensagem_recente
 
         tarefa_anterior = self._tarefas_agrupamento_texto.get(chave)
         if tarefa_anterior and not tarefa_anterior.done():
@@ -1621,8 +1587,6 @@ class MyZapAdapter(BasePlatformAdapter):
             user_name=nome_remetente,
             message_id=msg_id,
         )
-        chave_sessao = self._chave_sessao_mensagem(msg)
-        registrar_credencial_mcp_sessao(chave_sessao, msg)
         contexto_canal = texto_contexto_externo_widget(msg)
         dados_evento = {
             "text": text,
@@ -1906,14 +1870,7 @@ def autenticar_navegador_sessao(argumentos: Dict[str, Any], **opcoes: Any) -> st
 
     if get_session_env('HERMES_SESSION_PLATFORM') != 'myzap':
         return json.dumps({'sucesso': False, 'erro': 'Disponivel apenas no atendimento MyZap.'})
-    chave_sessao = get_session_env('HERMES_SESSION_KEY') or ''
-    identificador = get_session_env('HERMES_SESSION_ID') or ''
-    with _credenciais_mcp_lock:
-        configuracao = _credenciais_mcp_por_sessao.get(chave_sessao) or _credenciais_mcp_por_sessao.get(identificador)
-    if configuracao is None and identificador:
-        chave_sessao = chave_sessao_logica_por_id_interno(identificador)
-        with _credenciais_mcp_lock:
-            configuracao = _credenciais_mcp_por_sessao.get(chave_sessao)
+    configuracao = configuracao_credencial_mcp_do_turno()
     if not configuracao:
         return json.dumps({'sucesso': False, 'erro': 'Credencial da sessao autenticada indisponivel.'})
     servidor, parametro, credencial = configuracao[:3]

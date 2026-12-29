@@ -2,7 +2,8 @@ import json
 import shutil
 import subprocess
 import sys
-from types import ModuleType
+from contextvars import ContextVar
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -81,8 +82,10 @@ def test_falha_fechada_sem_credencial_ou_projeto_e_nao_vaza_erros():
 def test_isola_sessoes_e_nao_aceita_contexto_sem_myzap(monkeypatch):
     valores = {'HERMES_SESSION_PLATFORM': 'myzap', 'HERMES_SESSION_KEY': 'primeira',
                'HERMES_SESSION_PROFILE': 'atendente-transportadora'}
+    turno = ContextVar('turno_teste_navegador', default=None)
     contexto = ModuleType('gateway.session_context')
     contexto.get_session_env = lambda nome: valores.get(nome, '')
+    contexto._SESSION_TURN_EVENT = turno
     navegador = ModuleType('tools.browser_tool')
     navegador.browser_navigate = lambda url, task_id: json.dumps({'success': True, 'url': url})
     navegador_exec = ModuleType('tools.browser_use_cli')
@@ -97,13 +100,18 @@ def test_isola_sessoes_e_nao_aceita_contexto_sem_myzap(monkeypatch):
                          ('tools.browser_use_cli', navegador_exec),
                          ('tools.browser_vault_tool', cofre), ('agent.redact', redacao)]:
         monkeypatch.setitem(sys.modules, nome, modulo)
-    monkeypatch.setattr(adapter, '_credenciais_mcp_por_sessao', {
-        'primeira': ('geranet_transportadora', 'chave_api', 'segredo-primeira'),
-        'segunda': ('geranet_transportadora', 'chave_api', 'segredo-segunda'),
-    })
     for sessao in ('primeira', 'segunda'):
         valores['HERMES_SESSION_KEY'] = sessao
-        resposta = adapter.autenticar_navegador_sessao({}, task_id='tarefa-' + sessao)
+        mensagem = {'usuarioExternoId': 'segredo-' + sessao, 'contextoExterno': {
+            'mcp_preferido': 'geranet_transportadora',
+            'mcp_geranet_transportadora_parametro_credencial': 'chave_api',
+        }}
+        evento = SimpleNamespace(raw_message=mensagem, source=SimpleNamespace(platform=SimpleNamespace(value='myzap')))
+        token = turno.set(evento)
+        try:
+            resposta = adapter.autenticar_navegador_sessao({}, task_id='tarefa-' + sessao)
+        finally:
+            turno.reset(token)
         assert json.loads(resposta)['sucesso'] is True
         assert 'segredo-' not in resposta
         assert 'segredo-' + sessao in expressoes[-1][1]

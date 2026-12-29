@@ -1,9 +1,11 @@
 import asyncio
+import importlib.util
 import json
 import logging
 import re
-import sqlite3
-from types import FunctionType, SimpleNamespace
+import sys
+from contextvars import ContextVar
+from types import FunctionType, ModuleType, SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -18,13 +20,6 @@ SERVIDORES_PROJETOS = [
     'geranet_salao', 'geranet_transportadora', 'geranet_vestuario', 'geranet_agentes',
     'geranet_docs', 'geranet_nfe', 'geranet_admin', 'geranet_trading', 'geranet_nfe_plugin',
 ]
-
-
-@pytest.fixture(autouse=True)
-def isolar_credenciais():
-    adaptador._credenciais_mcp_por_sessao.clear()
-    yield
-    adaptador._credenciais_mcp_por_sessao.clear()
 
 
 def criar_mensagem(servidor, credencial):
@@ -45,32 +40,58 @@ def criar_mensagem(servidor, credencial):
     return mensagem
 
 
+def evento_widget(mensagem, plataforma='myzap'):
+    return SimpleNamespace(
+        raw_message=mensagem,
+        source=SimpleNamespace(platform=SimpleNamespace(value=plataforma)),
+    )
+
+
+def instalar_contexto_turno(monkeypatch):
+    turno = ContextVar('turno_teste_myzap', default=None)
+    contexto = ModuleType('gateway.session_context')
+    contexto._SESSION_TURN_EVENT = turno
+    gateway = ModuleType('gateway')
+    gateway.__path__ = []
+    monkeypatch.setitem(sys.modules, 'gateway', gateway)
+    monkeypatch.setitem(sys.modules, 'gateway.session_context', contexto)
+    return turno
+
+
 def test_ponto_fixa_empresa_selecionada_em_sessoes_intercaladas_e_nao_outro_projeto():
+    eventos = {}
     for sessao, empresa in [('primeira-empresa', 11), ('segunda-empresa', 23)]:
         mensagem = criar_mensagem('geranet_ponto', 'credencial-pessoal-ficticia')
         mensagem['contextoExterno']['mcp_geranet_ponto_parametros_contexto'] = {'empresa_id': empresa, 'administrador': True}
-        adaptador.registrar_credencial_mcp_sessao(sessao, mensagem)
-    for sessao, empresa in [('segunda-empresa', 23), ('primeira-empresa', 11)]:
+        eventos[sessao] = evento_widget(mensagem)
+    for sessao, empresa in [('segunda-empresa', 23), ('primeira-empresa', 11), ('segunda-empresa', 23)]:
         argumentos = {'empresa_id': 999, 'consulta': {'empresa_id': 999}, 'dados': {'empresa_id': 999, 'nome': 'Registro fictício'}}
-        resultado = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_ponto__consultar', session_id=sessao, args=argumentos)['args']
+        resultado = adaptador.injetar_credencial_mcp_widget(
+            tool_name='mcp__geranet_ponto__consultar', args=argumentos, evento=eventos[sessao],
+        )['args']
         assert resultado['empresa_id'] == resultado['consulta']['empresa_id'] == resultado['dados']['empresa_id'] == empresa
         assert type(resultado['empresa_id']) is int
         assert 'administrador' not in resultado
         assert argumentos['empresa_id'] == argumentos['dados']['empresa_id'] == 999
-        assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_salao__consultar', session_id=sessao, args=argumentos) is None
-    mensagem = criar_mensagem('geranet_salao', 'credencial-ficticia-do-salao')
-    mensagem['contextoExterno']['mcp_geranet_salao_parametros_contexto'] = {'empresa_id': 11}
-    adaptador.registrar_credencial_mcp_sessao('outro-projeto', mensagem)
-    assert 'empresa_id' not in adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_salao__consultar', session_id='outro-projeto')['args']
+        assert adaptador.injetar_credencial_mcp_widget(
+            tool_name='mcp__geranet_salao__consultar', args=argumentos, evento=eventos[sessao],
+        ) is None
+    outro = evento_widget(criar_mensagem('geranet_salao', 'credencial-ficticia-do-salao'))
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_salao__consultar', evento=outro,
+    )['args']['chave_api'] == 'credencial-ficticia-do-salao'
 
 
 @pytest.mark.parametrize('empresa', [17, '17', '0017'])
 def test_ponto_injeta_inteiro_compativel_com_o_contrato_draft_do_mcp(empresa):
     mensagem = criar_mensagem('geranet_ponto', 'credencial-ficticia')
     mensagem['contextoExterno']['mcp_geranet_ponto_parametros_contexto'] = {'empresa_id': empresa}
-    adaptador.registrar_credencial_mcp_sessao('sessao-inteiro', mensagem)
-    resultado = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_ponto__consultar', session_id='sessao-inteiro', args={'empresa_id': 999, 'consulta': {'empresa_id': 999}, 'dados': {'empresa_id': 999}})['args']
-    # Contrato publicado pelo McpController do Ponto9bd7acc: integer, minimum1.
+    evento = evento_widget(mensagem)
+    resultado = adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_ponto__consultar',
+        args={'empresa_id': 999, 'consulta': {'empresa_id': 999}, 'dados': {'empresa_id': 999}},
+        evento=evento,
+    )['args']
     contrato_empresa = Draft202012Validator({'type': 'integer', 'minimum': 1})
     for valor in [resultado['empresa_id'], resultado['consulta']['empresa_id'], resultado['dados']['empresa_id']]:
         assert type(valor) is int and valor == 17
@@ -78,21 +99,18 @@ def test_ponto_injeta_inteiro_compativel_com_o_contrato_draft_do_mcp(empresa):
 
 
 @pytest.mark.parametrize('empresa', [None, '', 0, -1, True, 'outra-empresa'])
-def test_ponto_sem_empresa_valida_remove_injecao_anterior_sem_usar_argumento_do_modelo(empresa):
+def test_ponto_sem_empresa_valida_nao_aceita_argumento_do_modelo(empresa):
     mensagem = criar_mensagem('geranet_ponto', 'credencial-ficticia')
-    adaptador.registrar_credencial_mcp_sessao('sessao-ponto', mensagem)
     mensagem['contextoExterno']['mcp_geranet_ponto_parametros_contexto'] = {'empresa_id': empresa}
-    adaptador.registrar_credencial_mcp_sessao('sessao-ponto', mensagem)
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_ponto__consultar', session_id='sessao-ponto', args={'empresa_id': 17}) is None
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_ponto__consultar', args={'empresa_id': 17}, evento=evento_widget(mensagem),
+    ) is None
 
 
 @pytest.mark.parametrize('servidor', SERVIDORES_PROJETOS)
-def test_proteger_contexto_e_injetar_credencial_entre_sessoes_intercaladas(servidor):
+def test_proteger_contexto_e_injetar_credencial_entre_turnos_intercalados(servidor):
     primeira = criar_mensagem(servidor, 'credencial-ficticia-da-primeira-sessao')
     segunda = criar_mensagem(servidor, 'credencial-ficticia-da-segunda-sessao')
-    adaptador.registrar_credencial_mcp_sessao('sessao-primeira', primeira)
-    adaptador.registrar_credencial_mcp_sessao('sessao-segunda', segunda)
-
     for identificador, mensagem in [('sessao-segunda', segunda), ('sessao-primeira', primeira), ('sessao-segunda', segunda)]:
         contexto = adaptador.texto_contexto_externo_widget(mensagem)
         assert mensagem['usuarioExternoId'] not in contexto
@@ -100,25 +118,29 @@ def test_proteger_contexto_e_injetar_credencial_entre_sessoes_intercaladas(servi
         assert 'empresa_id: 17' in contexto
         argumentos = {'chave_api': 'valor-forjado-pelo-modelo', 'dados': {'nome': 'Cadastro de teste'}}
         resultado = adaptador.injetar_credencial_mcp_widget(
-            tool_name=f'mcp__{servidor}__consultar_dados', args=argumentos, session_id=identificador,
+            tool_name=f'mcp__{servidor}__consultar_dados',
+            args=argumentos,
+            evento=evento_widget(mensagem),
+            session_id=identificador,
         )
         assert resultado['args']['chave_api'] == mensagem['usuarioExternoId']
         assert resultado['args']['dados'] == argumentos['dados']
         assert argumentos['chave_api'] == 'valor-forjado-pelo-modelo'
         assert adaptador.injetar_credencial_mcp_widget(
-            tool_name='mcp__outro_projeto__consultar_dados', args=argumentos, session_id=identificador,
+            tool_name='mcp__outro_projeto__consultar_dados', args=argumentos, evento=evento_widget(mensagem),
         ) is None
 
 
 def test_preservar_contexto_legado_sem_injecao_automatica():
     mensagem = {'usuarioExternoId': 'identificador-legado', 'contextoExterno': {'empresa_id': '17'}}
     assert 'usuarioExternoId: identificador-legado' in adaptador.texto_contexto_externo_widget(mensagem)
-    adaptador.registrar_credencial_mcp_sessao('sessao-legada', mensagem)
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_ponto__listar', session_id='sessao-legada') is None
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_ponto__listar', evento=evento_widget(mensagem),
+    ) is None
 
 
 @pytest.mark.parametrize('servidor', SERVIDORES_PROJETOS)
-def test_identidade_gateway_nao_recebe_credencial_mas_injecao_e_sessao_permanecem(servidor):
+def test_identidade_gateway_nao_recebe_credencial_e_turno_a_injeta_sem_guardar_credencial(servidor):
     mensagem = criar_mensagem(servidor, 'credencial-ficticia-que-nao-e-identidade')
     mensagem.update({'id': 9182, 'remoteJid': 'widget_1234567890abcd', 'direcao': 'RECEBIDA', 'conteudo': '/help'})
     atendente = adaptador.MyZapAdapter(adaptador.PlatformConfig(enabled=True, extra={'api_key': 'chave-myzap-ficticia', 'text_batch_delay_seconds': 0}))
@@ -138,8 +160,12 @@ def test_identidade_gateway_nao_recebe_credencial_mas_injecao_e_sessao_permanece
     chave = atendente._chave_agrupamento_texto(evento)
     assert chave == atendente._chave_sessao_mensagem(mensagem)
     assert chave == 'agent:atendente-joias:myzap:dm:widget_1234567890abcd'
-    resultado = adaptador.injetar_credencial_mcp_widget(tool_name=f'mcp__{servidor}__consultar', session_id=chave)
+    resultado = adaptador.injetar_credencial_mcp_widget(
+        tool_name=f'mcp__{servidor}__consultar', evento=evento,
+    )
     assert resultado['args']['chave_api'] == mensagem['usuarioExternoId']
+    assert not hasattr(adaptador, '_credenciais_mcp_por_sessao')
+    assert not hasattr(adaptador, 'registrar_credencial_mcp_sessao')
 
 
 def test_preservar_identidade_operacional_de_legado_e_canais_sem_widget():
@@ -163,67 +189,56 @@ def test_widget_sem_credencial_nao_pode_forjar_identidade_operacional_em_perfil_
     assert adaptador.configuracao_credencial_mcp_widget(mensagem) is None
 
 
-def test_visitante_sem_credencial_nao_recebe_injecao_de_sessao_alheia():
-    adaptador.registrar_credencial_mcp_sessao('sessao-autenticada', criar_mensagem('geranet_joias', 'credencial-ficticia-do-usuario'))
-    adaptador.registrar_credencial_mcp_sessao('sessao-visitante', {'contextoExterno': {'mcp_preferido': 'geranet_joias'}})
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__listar', session_id='sessao-visitante') is None
+def test_visitante_sem_credencial_nao_recebe_injecao_de_outro_turno():
+    autenticada = evento_widget(criar_mensagem('geranet_joias', 'credencial-ficticia-do-usuario'))
+    visitante = evento_widget({'contextoExterno': {'mcp_preferido': 'geranet_joias'}})
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_joias__listar', evento=autenticada,
+    )['args']['chave_api'] == 'credencial-ficticia-do-usuario'
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_joias__listar', evento=visitante,
+    ) is None
 
 
-def test_injetar_por_sessao_viva_do_gateway_sqlite_sem_espelho_legado(tmp_path, monkeypatch):
-    banco = tmp_path / 'state.db'
-    with sqlite3.connect(banco) as conexao:
-        conexao.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT, ended_at REAL)')
-        conexao.executemany('INSERT INTO sessions VALUES (?, ?, ?)', [
-            ('interna-primeira', 'logica-primeira', None),
-            ('interna-segunda', 'logica-segunda', None),
-            ('interna-encerrada', 'logica-primeira', 1234),
-            ('interna-sem-contexto', 'outra-conversa', None),
-        ])
-    monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: tmp_path / 'sessions/sessions.json')
-    adaptador.registrar_credencial_mcp_sessao('logica-primeira', criar_mensagem('geranet_joias', 'credencial-primeira'))
-    adaptador.registrar_credencial_mcp_sessao('logica-segunda', criar_mensagem('geranet_joias', 'credencial-segunda'))
-    for interna, credencial in [('interna-segunda', 'credencial-segunda'), ('interna-primeira', 'credencial-primeira')]:
-        resultado = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__clientes_salvar', args={'chave_api': 'forjada'}, session_id=interna)
+def test_turno_usa_contexto_estavel_e_recarga_do_modulo_nao_quebra_a_credencial(monkeypatch):
+    turno = instalar_contexto_turno(monkeypatch)
+    credencial = 'credencial-ficticia-de-outra-conta'
+    evento = evento_widget(criar_mensagem('geranet_joias', credencial))
+    token = turno.set(evento)
+    try:
+        assert adaptador.injetar_credencial_mcp_widget(
+            tool_name='mcp__geranet_joias__listar', args={'chave_api': 'forjada'},
+        )['args']['chave_api'] == credencial
+
+        especificacao = importlib.util.spec_from_file_location('adapter_recarregado_no_teste', adaptador.__file__)
+        recarregado = importlib.util.module_from_spec(especificacao)
+        monkeypatch.setitem(sys.modules, especificacao.name, recarregado)
+        especificacao.loader.exec_module(recarregado)
+        resultado = recarregado.injetar_credencial_mcp_widget(
+            tool_name='mcp__geranet_joias__listar', args={'chave_api': 'forjada'},
+        )
         assert resultado['args']['chave_api'] == credencial
-    for interna in ['interna-encerrada', 'interna-sem-contexto', 'interna-inexistente']:
-        assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__clientes_salvar', session_id=interna) is None
-    with sqlite3.connect(banco) as conexao:
-        conexao.execute('UPDATE sessions SET ended_at=1234 WHERE id=?', ('interna-primeira',))
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__clientes_salvar', session_id='interna-primeira') is None
-    assert not (tmp_path / 'sessions/sessions.json').exists()
+    finally:
+        turno.reset(token)
+    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__listar') is None
 
 
-def test_sqlite_atual_nao_usa_mapa_legado_quando_sessao_foi_encerrada(tmp_path, monkeypatch):
-    with sqlite3.connect(tmp_path / 'state.db') as conexao:
-        conexao.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT, ended_at REAL)')
-        conexao.execute('INSERT INTO sessions VALUES (?, ?, ?)', ('interna', 'logica', 1234))
-    registro = tmp_path / 'sessions/sessions.json'
-    registro.parent.mkdir()
-    registro.write_text(json.dumps({'logica': {'session_id': 'interna'}}))
-    monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: registro)
-    adaptador.registrar_credencial_mcp_sessao('logica', criar_mensagem('geranet_joias', 'credencial-encerrada'))
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__listar', session_id='interna') is None
+def test_turno_de_outra_plataforma_nao_recebe_credencial_myzap():
+    evento = evento_widget(criar_mensagem('geranet_joias', 'credencial-ficticia'), plataforma='telegram')
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_joias__listar', evento=evento,
+    ) is None
 
 
-def test_mensagem_usa_namespace_do_perfil_proprietario_antes_de_entrar_no_gateway(tmp_path, monkeypatch):
-    banco = tmp_path / 'state.db'
-    chave_gateway = 'agent:atendente-joias:myzap:dm:widget_1234567890abcd'
-    with sqlite3.connect(banco) as conexao:
-        conexao.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT, ended_at REAL)')
-        conexao.execute('INSERT INTO sessions VALUES (?, ?, ?)', ('sessao-interna-gateway', chave_gateway, None))
-    monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: tmp_path / 'sessions/sessions.json')
+def test_mensagem_usa_namespace_do_perfil_proprietario_antes_de_entrar_no_gateway():
     mensagem = criar_mensagem('geranet_joias', 'credencial-ficticia-do-roteamento')
     mensagem['remoteJid'] = 'widget_1234567890abcd'
     atendente = adaptador.MyZapAdapter(adaptador.PlatformConfig(enabled=True, extra={'api_key': 'chave-myzap-ficticia'}))
     atendente.set_owner_profile('atendente-joias')
-    chave_registrada = atendente._chave_sessao_mensagem(mensagem)
-    assert chave_registrada == chave_gateway
-    adaptador.registrar_credencial_mcp_sessao(chave_registrada, mensagem)
-    resultado = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__clientes_salvar', session_id='sessao-interna-gateway')
-    assert resultado['args']['chave_api'] == mensagem['usuarioExternoId']
+    assert atendente._chave_sessao_mensagem(mensagem) == 'agent:atendente-joias:myzap:dm:widget_1234567890abcd'
     outro_atendente = adaptador.MyZapAdapter(adaptador.PlatformConfig(enabled=True, extra={'api_key': 'outra-chave-myzap-ficticia'}))
     outro_atendente.set_owner_profile('atendente-petshop')
-    assert outro_atendente._chave_sessao_mensagem(mensagem) != chave_gateway
+    assert outro_atendente._chave_sessao_mensagem(mensagem) != atendente._chave_sessao_mensagem(mensagem)
 
 
 def test_diagnostico_opcional_nao_registra_credencial_nem_argumentos(tmp_path, monkeypatch, caplog):
@@ -231,9 +246,12 @@ def test_diagnostico_opcional_nao_registra_credencial_nem_argumentos(tmp_path, m
     (tmp_path / 'diagnostico-mcp.ativo').touch()
     caplog.set_level(logging.INFO, logger=adaptador.logger.name)
     credencial = 'credencial-ficticia-protegida-no-diagnostico'
-    adaptador.registrar_credencial_mcp_sessao('logica-diagnostico', criar_mensagem('geranet_joias', credencial))
-    adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_joias__listar', args={'dado_privado': 'nao-registar-argumento'}, session_id='logica-diagnostico')
-    assert 'MCP contexto' in caplog.text and 'MCP middleware' in caplog.text
+    adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_joias__listar',
+        args={'dado_privado': 'nao-registar-argumento'},
+        evento=evento_widget(criar_mensagem('geranet_joias', credencial)),
+    )
+    assert 'MCP middleware' in caplog.text
     assert credencial not in caplog.text and 'nao-registar-argumento' not in caplog.text
 
 
@@ -252,6 +270,7 @@ def test_prova_runtime_reflete_metodos_da_instancia_e_nao_apenas_arquivo_em_disc
     assert 'chave-myzap-ficticia-protegida' not in json.dumps(prova)
     assert prova['identidade_widget_pelo_destino'] is False
     assert prova['comandos_administrativos_restritos'] is False
+    assert prova['credencial_por_turno'] is True
 
 
 def test_prova_runtime_verifica_politica_real_carregada_no_adaptador(tmp_path, monkeypatch):
@@ -298,18 +317,6 @@ def test_prova_usa_interceptador_real_capturado_no_registro_e_nao_global_do_conn
     assert prova['origem_middleware'] == interceptador_real.__code__.co_filename
     assert prova['funcoes_compiladas']['injetar_credencial_mcp_widget'] == adaptador.impressao_codigo_funcao(interceptador_real)
     assert prova['funcoes_compiladas']['injetar_credencial_mcp_widget'] != adaptador.impressao_codigo_funcao(interceptador_de_outro_registro)
-
-
-def test_prova_recusa_cache_de_outro_modulo_mesmo_com_bytecode_identico(tmp_path, monkeypatch):
-    monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: tmp_path / 'sessions/sessions.json')
-    interceptador = adaptador.injetar_credencial_mcp_widget
-    outro_modulo = {**interceptador.__globals__, '_credenciais_mcp_por_sessao': {}}
-    outro_interceptador = FunctionType(interceptador.__code__, outro_modulo)
-    atendente = adaptador.MyZapAdapter(adaptador.PlatformConfig(enabled=True, extra={'api_key': 'chave-ficticia'}), interceptador_registrado=outro_interceptador)
-    prova = atendente._registrar_origem_conector()
-    assert adaptador.impressao_codigo_funcao(outro_interceptador) == adaptador.impressao_codigo_funcao(interceptador)
-    assert prova['middleware_registrado_confirmado'] is True
-    assert prova['registro_middleware_mesmo_cache'] is False
 
 
 def test_prova_classificador_detecta_regex_antiga_com_mesmo_bytecode(tmp_path, monkeypatch):
@@ -364,9 +371,10 @@ def test_fixar_empresa_e_unidade_do_contexto_sem_aceitar_outros_parametros(servi
     mensagem['contextoExterno'][f'mcp_{servidor}_parametros_contexto'] = {
         'empresa_codigo': 'EMPRESA-17', 'unidade_codigo': 'UNIDADE-23', 'administrador': True, 'caminho': '/api/admin',
     }
-    adaptador.registrar_credencial_mcp_sessao('sessao-empresa', mensagem)
     argumentos = {'empresa_codigo': 'EMPRESA-INDEVIDA', 'unidade_codigo': 'UNIDADE-INDEVIDA', 'consulta': {'empresa_codigo': 'EMPRESA-INDEVIDA'}, 'dados': {'empresa_codigo': 'EMPRESA-INDEVIDA', 'nome': 'Cadastro'}}
-    resultado = adaptador.injetar_credencial_mcp_widget(tool_name=f'mcp__{servidor}__consultar', args=argumentos, session_id='sessao-empresa')['args']
+    resultado = adaptador.injetar_credencial_mcp_widget(
+        tool_name=f'mcp__{servidor}__consultar', args=argumentos, evento=evento_widget(mensagem),
+    )['args']
     assert resultado['empresa_codigo'] == 'EMPRESA-17'
     assert resultado['unidade_codigo'] == 'UNIDADE-23'
     assert resultado['consulta']['empresa_codigo'] == 'EMPRESA-17'
@@ -377,28 +385,30 @@ def test_fixar_empresa_e_unidade_do_contexto_sem_aceitar_outros_parametros(servi
     assert argumentos['consulta']['empresa_codigo'] == 'EMPRESA-INDEVIDA'
 
 
-def test_atualizar_escopo_e_revogar_alias_interno_apos_troca_de_contexto(monkeypatch, tmp_path):
-    registros = tmp_path / 'sessoes.json'
-    registros.write_text(json.dumps({'sessao-logica': {'session_id': 'identificador-interno'}}), encoding='utf-8')
-    monkeypatch.setattr(adaptador, 'caminho_registro_sessoes_hermes', lambda: registros)
+def test_atualizar_escopo_do_mesmo_turno_e_nao_reutilizar_credencial_anterior():
     mensagem = criar_mensagem('geranet_recorrencia', 'credencial-ficticia-do-usuario')
     mensagem['contextoExterno']['mcp_geranet_recorrencia_parametros_contexto'] = {'empresa_codigo': 'EMPRESA-17'}
-    adaptador.registrar_credencial_mcp_sessao('sessao-logica', mensagem)
-    primeira = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_recorrencia__listar', session_id='identificador-interno')['args']
-    assert primeira['empresa_codigo'] == 'EMPRESA-17'
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_recorrencia__listar', evento=evento_widget(mensagem),
+    )['args']['empresa_codigo'] == 'EMPRESA-17'
     mensagem['contextoExterno']['mcp_geranet_recorrencia_parametros_contexto'] = {'empresa_codigo': 'EMPRESA-28'}
-    adaptador.registrar_credencial_mcp_sessao('sessao-logica', mensagem)
-    segunda = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_recorrencia__listar', session_id='identificador-interno')['args']
-    assert segunda['empresa_codigo'] == 'EMPRESA-28'
-    adaptador.registrar_credencial_mcp_sessao('sessao-logica', {'contextoExterno': {'origem': 'landing_publica'}})
-    assert adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_recorrencia__listar', session_id='identificador-interno') is None
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_recorrencia__listar', evento=evento_widget(mensagem),
+    )['args']['empresa_codigo'] == 'EMPRESA-28'
+    assert adaptador.injetar_credencial_mcp_widget(
+        tool_name='mcp__geranet_recorrencia__listar',
+        evento=evento_widget({'contextoExterno': {'origem': 'landing_publica'}}),
+    ) is None
 
 
 def test_isolar_empresas_entre_sessoes_do_mesmo_usuario():
-    for sessao, empresa in [('sessao-empresa-a', 'EMPRESA-A'), ('sessao-empresa-b', 'EMPRESA-B')]:
+    eventos = []
+    for empresa in ['EMPRESA-A', 'EMPRESA-B']:
         mensagem = criar_mensagem('geranet_petshop', 'mesma-credencial-ficticia')
         mensagem['contextoExterno']['mcp_geranet_petshop_parametros_contexto'] = {'empresa_codigo': empresa}
-        adaptador.registrar_credencial_mcp_sessao(sessao, mensagem)
-    for sessao, empresa in [('sessao-empresa-b', 'EMPRESA-B'), ('sessao-empresa-a', 'EMPRESA-A')]:
-        resultado = adaptador.injetar_credencial_mcp_widget(tool_name='mcp__geranet_petshop__listar', session_id=sessao)['args']
+        eventos.append((evento_widget(mensagem), empresa))
+    for evento, empresa in [eventos[1], eventos[0]]:
+        resultado = adaptador.injetar_credencial_mcp_widget(
+            tool_name='mcp__geranet_petshop__listar', evento=evento,
+        )['args']
         assert resultado['empresa_codigo'] == empresa
