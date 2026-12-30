@@ -710,15 +710,15 @@ def test_agrupa_textos_da_mesma_sessao_e_reinicia_a_janela(monkeypatch):
     asyncio.run(run())
 
 
-def test_usa_dez_e_quinze_segundos_por_padrao(monkeypatch):
+def test_usa_vinte_e_cinco_e_trinta_e_cinco_segundos_por_padrao(monkeypatch):
     monkeypatch.delenv("MYZAP_TEXT_BATCH_DELAY_SECONDS", raising=False)
     monkeypatch.delenv("MYZAP_TEXT_BATCH_SPLIT_DELAY_SECONDS", raising=False)
     monkeypatch.delenv("MYZAP_TEXT_BATCH_LONG_THRESHOLD", raising=False)
     configuracao = PlatformConfig(enabled=True, extra={"base_url": "https://example.test/api/v1", "api_key": "key"})
     adaptador = MyZapAdapter(configuracao)
 
-    assert adaptador._atraso_agrupamento_texto_segundos == 10.0
-    assert adaptador._atraso_agrupamento_texto_longo_segundos == 15.0
+    assert adaptador._atraso_agrupamento_texto_segundos == 25.0
+    assert adaptador._atraso_agrupamento_texto_longo_segundos == 35.0
     assert adaptador._limite_texto_longo_agrupamento == 1024
 
 

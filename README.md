@@ -158,8 +158,8 @@ linha. Isso evita respostas fragmentadas para sequências como “oi”, “bom 
 
 Os padrões são:
 
-- `10` segundos após a última mensagem para textos com até `1.024` caracteres;
-- `15` segundos após a última mensagem para textos maiores;
+- `25` segundos após a última mensagem para textos com até `1.024` caracteres;
+- `35` segundos após a última mensagem para textos maiores;
 - mídias, como áudio, imagem, vídeo e documentos, continuam sendo encaminhadas
   imediatamente para o pipeline do Hermes.
 
